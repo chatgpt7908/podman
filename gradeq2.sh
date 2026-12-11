@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-CONTAINER="acme-demo-html"
+CONTAINER="acme-demo-nginx"
 EXPECTED_IMAGE="oci-registry:5000/nginx:latest"
-HOST_DIR="/home/desktop/workspace/acme-demo-html"
-CTR_DIR="/usr/share/nginx/html"
-HOST_PORT="8001"; CTR_PORT="80"
+HOST_PORT="8002"; CTR_PORT="80"
 URL="http://localhost:${HOST_PORT}"
+EXPECTED_MSG="Welcome to ACME Corporation"
 
 PASS=0; FAIL=0; WARN=0
 pass(){ printf '  \033[1;32m[PASS]\033[0m %s\n' "$*"; PASS=$((PASS+1)); }
@@ -54,19 +53,45 @@ else
   fail "Skipping port check"
 fi
 
-section "Bind mount"
+section "No bind mount (files must be copied)"
 if (( EXISTS )); then
   MOUNTS=$(podman inspect --format '{{range .Mounts}}{{.Type}}|{{.Source}}|{{.Destination}};{{end}}' "$CONTAINER" 2>/dev/null || echo '')
-  if echo "$MOUNTS" | grep -q "bind|${HOST_DIR}|${CTR_DIR}"; then
-    pass "Bind mount ${HOST_DIR} -> ${CTR_DIR}"
+  if [[ -z "$MOUNTS" ]]; then
+    pass "No bind mounts (copy-based setup)"
   else
-    fail "Bind mount not found. Got: $MOUNTS"
+    warn "Mounts present: $MOUNTS (Q2 expects copies)"
   fi
-else
-  fail "Skipping mount check"
 fi
 
-section "HTTP reachable at $URL"
+section "Web content at /html/index.html"
+if (( EXISTS )); then
+  if podman exec "$CONTAINER" test -f /html/index.html 2>/dev/null; then
+    pass "/html/index.html exists"
+    if podman exec "$CONTAINER" grep -q "$EXPECTED_MSG" /html/index.html 2>/dev/null; then
+      pass "Contains '${EXPECTED_MSG}'"
+    else
+      fail "Missing '${EXPECTED_MSG}'"
+    fi
+  else
+    fail "/html/index.html missing (try: podman cp <src>/html/. acme-demo-nginx:/html)"
+  fi
+fi
+
+section "Config at /etc/nginx/conf.d/default.conf"
+if (( EXISTS )); then
+  if podman exec "$CONTAINER" test -f /etc/nginx/conf.d/default.conf 2>/dev/null; then
+    pass "default.conf exists"
+    if podman exec "$CONTAINER" grep -qE 'root[[:space:]]+/html' /etc/nginx/conf.d/default.conf 2>/dev/null; then
+      pass "root points to /html"
+    else
+      fail "default.conf missing 'root /html'"
+    fi
+  else
+    fail "default.conf missing"
+  fi
+fi
+
+section "HTTP at $URL"
 HTTP_OK=0
 if curl -fsS --max-time 5 "$URL" >/dev/null 2>&1; then
   pass "GET $URL returned 200"; HTTP_OK=1
@@ -74,44 +99,14 @@ else
   fail "GET $URL failed"
 fi
 
-section "Served content == host index.html"
-if (( HTTP_OK )) && [[ -f "${HOST_DIR}/index.html" ]]; then
-  if diff -q <(curl -fsS --max-time 5 "$URL" 2>/dev/null) "${HOST_DIR}/index.html" >/dev/null 2>&1; then
-    pass "Byte-for-byte match"
+section "Served content"
+if (( HTTP_OK )); then
+  BODY=$(curl -fsS --max-time 5 "$URL" 2>/dev/null || true)
+  if echo "$BODY" | grep -q "$EXPECTED_MSG"; then
+    pass "Page shows '${EXPECTED_MSG}'"
   else
-    fail "Mismatch"
-  fi
-elif (( HTTP_OK )); then
-  fail "Host file missing"
-fi
-
-section "Live update (no restart)"
-if (( HTTP_OK )) && [[ -f "${HOST_DIR}/index.html" ]]; then
-  BACKUP=$(mktemp); cp "${HOST_DIR}/index.html" "$BACKUP"
-  restore(){ cp "$BACKUP" "${HOST_DIR}/index.html" 2>/dev/null || true; rm -f "$BACKUP"; }
-  trap restore EXIT
-  MARKER="grader-live-$(date +%s)-${RANDOM}${RANDOM}"
-  if echo "$MARKER" > "${HOST_DIR}/index.html"; then
-    sleep 1
-    if curl -fsS --max-time 5 "$URL" 2>/dev/null | grep -q "$MARKER"; then
-      pass "Live changes reflected"
-    else
-      fail "Changes NOT reflected"
-    fi
-    restore; trap - EXIT
-  else
-    fail "Cannot write to host index.html"
-  fi
-else
-  fail "Skipping live-update test"
-fi
-
-section "Content sanity"
-if [[ -f "${HOST_DIR}/index.html" ]]; then
-  if grep -q "Welcome in Podman" "${HOST_DIR}/index.html"; then
-    info "Contains 'Welcome in Podman'"
-  else
-    info "Content changed (expected after testing)"
+    fail "Page does NOT show '${EXPECTED_MSG}' — reload not applied?"
+    info "Body: $(echo "$BODY" | tr -d '\n' | head -c 200)"
   fi
 fi
 
